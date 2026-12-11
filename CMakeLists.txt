@@ -18,6 +18,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # The program. Add every new .cpp file to this list.
 add_executable(medflow
     src/main.cpp
+    src/PgRepository.cpp
 )
 
 # Our own header files (.hpp) live in include/.
@@ -30,6 +31,10 @@ else()
     target_compile_options(medflow PRIVATE -Wall -Wextra)
 endif()
 
-# Later weeks add the libraries here:
-#   libpq  (PostgreSQL) - Week 2/3, when the code first talks to the database
+# libpq: the PostgreSQL client library (Task 12).
+# Ubuntu: sudo apt install libpq-dev
+find_package(PostgreSQL REQUIRED)
+target_link_libraries(medflow PRIVATE PostgreSQL::PostgreSQL)
+
+# Later weeks add more libraries here:
 #   SQLite (offline cache) - Week 9
