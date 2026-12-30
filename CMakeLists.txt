@@ -19,6 +19,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_executable(medflow
     src/main.cpp
     src/PgRepository.cpp
+    src/InventoryService.cpp
 )
 
 # Our own header files (.hpp) live in include/.
