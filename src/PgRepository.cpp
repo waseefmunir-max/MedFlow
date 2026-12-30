@@ -1,6 +1,7 @@
 // PgRepository.cpp
-// MedFlow - Task 12 (Week 3): PostgreSQL repository, medicine part.
-// See PgRepository.hpp for what is done here and what is left for task 13.
+// MedFlow - Week 3: PostgreSQL repository.
+// Task 12: connection, transactions, medicine CRUD.
+// Task 13: pharmacy and batch CRUD.
 
 #include "PgRepository.hpp"
 
@@ -76,8 +77,55 @@ std::vector<Medicine> medicinesFrom(PGresult* res) {
     return list;
 }
 
-[[noreturn]] void notYet(const std::string& what) {
-    throw RepositoryError(what + " is not implemented yet (task 13)");
+// Builds a Pharmacy from row `row` of a result with the columns
+// id, name, zone, lead_time_days (in that order).
+Pharmacy pharmacyFromRow(PGresult* res, int row) {
+    return Pharmacy(std::stoi(PQgetvalue(res, row, 0)),
+                    PQgetvalue(res, row, 1),
+                    PQgetvalue(res, row, 2),
+                    std::stoi(PQgetvalue(res, row, 3)));
+}
+
+// The columns every batch SELECT asks for, in the order batchFromRow reads them.
+// to_char makes the date always come back as YYYY-MM-DD, whatever the
+// server's date style is set to.
+const std::string kBatchColumns =
+    "id, medicine_id, pharmacy_id, batch_code, "
+    "to_char(expiry_date, 'YYYY-MM-DD'), qty, version";
+
+Batch batchFromRow(PGresult* res, int row) {
+    return Batch(std::stoi(PQgetvalue(res, row, 0)),
+                 std::stoi(PQgetvalue(res, row, 1)),
+                 std::stoi(PQgetvalue(res, row, 2)),
+                 PQgetvalue(res, row, 3),
+                 Date::parse(PQgetvalue(res, row, 4)),
+                 std::stoi(PQgetvalue(res, row, 5)),
+                 std::stoi(PQgetvalue(res, row, 6)));
+}
+
+std::vector<Batch> batchesFrom(PGresult* res) {
+    std::vector<Batch> list;
+    for (int row = 0; row < PQntuples(res); ++row) {
+        list.push_back(batchFromRow(res, row));
+    }
+    return list;
+}
+
+// Turns the usual batch mistakes into clear messages.
+[[noreturn]] void throwBatchError(const PGresult* res, PGconn* conn, const Batch& b) {
+    const std::string state = sqlState(res);
+    if (state == "23505") {  // UNIQUE (pharmacy_id, medicine_id, batch_code)
+        throw RepositoryError("Batch " + b.batchCode() +
+                              " already exists for this medicine at this pharmacy");
+    }
+    if (state == "23503") {  // FOREIGN KEY
+        throw RepositoryError("No medicine with id " + std::to_string(b.medicineId()) +
+                              " or no pharmacy with id " + std::to_string(b.pharmacyId()));
+    }
+    if (state == "23514") {  // CHECK (qty >= 0)
+        throw RepositoryError("Batch quantity cannot be negative");
+    }
+    throw RepositoryError("Database error: " + std::string(PQerrorMessage(conn)));
 }
 
 }  // namespace
@@ -167,14 +215,97 @@ void PgRepository::updateMedicine(const Medicine& m) {
     }
 }
 
-// ---------- Pharmacy and Batch: task 13 ----------
+// ---------- Pharmacy (task 13) ----------
+// Read only: pharmacies are created by the SQL scripts, not from the menu.
 
-bool PgRepository::getPharmacy(int, Pharmacy&) { notYet("getPharmacy"); }
-std::vector<Pharmacy> PgRepository::listPharmacies() { notYet("listPharmacies"); }
-int PgRepository::addBatch(const Batch&) { notYet("addBatch"); }
-bool PgRepository::getBatch(int, Batch&) { notYet("getBatch"); }
-bool PgRepository::findBatch(int, int, const std::string&, Batch&) { notYet("findBatch"); }
-std::vector<Batch> PgRepository::listBatches(int, int) { notYet("listBatches"); }
-void PgRepository::updateBatch(const Batch&) { notYet("updateBatch"); }
+bool PgRepository::getPharmacy(int id, Pharmacy& out) {
+    Result res = run(conn_,
+                     "SELECT id, name, zone, lead_time_days FROM pharmacy WHERE id = $1",
+                     {std::to_string(id)}, PGRES_TUPLES_OK);
+    if (PQntuples(res.get()) == 0) {
+        return false;
+    }
+    out = pharmacyFromRow(res.get(), 0);
+    return true;
+}
+
+std::vector<Pharmacy> PgRepository::listPharmacies() {
+    Result res = run(conn_,
+                     "SELECT id, name, zone, lead_time_days FROM pharmacy ORDER BY id",
+                     {}, PGRES_TUPLES_OK);
+    std::vector<Pharmacy> list;
+    for (int row = 0; row < PQntuples(res.get()); ++row) {
+        list.push_back(pharmacyFromRow(res.get(), row));
+    }
+    return list;
+}
+
+// ---------- Batch (task 13) ----------
+
+int PgRepository::addBatch(const Batch& b) {
+    Result res = exec(conn_,
+                      "INSERT INTO batch (medicine_id, pharmacy_id, batch_code, "
+                      "expiry_date, qty, version) "
+                      "VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+                      {std::to_string(b.medicineId()), std::to_string(b.pharmacyId()),
+                       b.batchCode(), b.expiryDate().toString(),
+                       std::to_string(b.qty()), std::to_string(b.version())});
+    if (failed(res, PGRES_TUPLES_OK)) {
+        throwBatchError(res.get(), conn_, b);
+    }
+    return std::stoi(PQgetvalue(res.get(), 0, 0));
+}
+
+bool PgRepository::getBatch(int id, Batch& out) {
+    Result res = run(conn_, "SELECT " + kBatchColumns + " FROM batch WHERE id = $1",
+                     {std::to_string(id)}, PGRES_TUPLES_OK);
+    if (PQntuples(res.get()) == 0) {
+        return false;
+    }
+    out = batchFromRow(res.get(), 0);
+    return true;
+}
+
+bool PgRepository::findBatch(int pharmacyId, int medicineId,
+                             const std::string& batchCode, Batch& out) {
+    Result res = run(conn_,
+                     "SELECT " + kBatchColumns + " FROM batch "
+                     "WHERE pharmacy_id = $1 AND medicine_id = $2 AND batch_code = $3",
+                     {std::to_string(pharmacyId), std::to_string(medicineId), batchCode},
+                     PGRES_TUPLES_OK);
+    if (PQntuples(res.get()) == 0) {
+        return false;
+    }
+    out = batchFromRow(res.get(), 0);
+    return true;
+}
+
+std::vector<Batch> PgRepository::listBatches(int pharmacyId, int medicineId) {
+    // FEFO order: the batch that expires first comes first.
+    Result res = run(conn_,
+                     "SELECT " + kBatchColumns + " FROM batch "
+                     "WHERE pharmacy_id = $1 AND medicine_id = $2 "
+                     "ORDER BY expiry_date, id",
+                     {std::to_string(pharmacyId), std::to_string(medicineId)},
+                     PGRES_TUPLES_OK);
+    return batchesFrom(res.get());
+}
+
+void PgRepository::updateBatch(const Batch& b) {
+    // version goes up by 1 on every change (used for conflict checks later).
+    Result res = exec(conn_,
+                      "UPDATE batch SET medicine_id = $1, pharmacy_id = $2, batch_code = $3, "
+                      "expiry_date = $4, qty = $5, version = version + 1 "
+                      "WHERE id = $6",
+                      {std::to_string(b.medicineId()), std::to_string(b.pharmacyId()),
+                       b.batchCode(), b.expiryDate().toString(),
+                       std::to_string(b.qty()), std::to_string(b.id())});
+    if (failed(res, PGRES_COMMAND_OK)) {
+        throwBatchError(res.get(), conn_, b);
+    }
+    if (std::string(PQcmdTuples(res.get())) == "0") {
+        throw RepositoryError("No batch with id " + std::to_string(b.id()));
+    }
+}
 
 }  // namespace medflow

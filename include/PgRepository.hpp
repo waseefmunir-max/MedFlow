@@ -1,9 +1,8 @@
 // PgRepository.hpp
-// MedFlow - Task 12 (Week 3): IRepository for the shared PostgreSQL server.
+// MedFlow - Week 3: IRepository for the shared PostgreSQL server.
 //
-// Task 12 (this file): connect, transactions, and medicine CRUD.
-// Task 13 (later):     pharmacy and batch CRUD. Until then those methods
-//                      throw RepositoryError("... not implemented yet").
+// Task 12: connect, transactions, and medicine CRUD.
+// Task 13: pharmacy and batch CRUD.
 //
 // Every SQL call uses PQexecParams with $1, $2 ... placeholders, so a value
 // typed by the user is never pasted into the SQL text (no SQL injection).
